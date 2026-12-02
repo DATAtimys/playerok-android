@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.PlayerokApp" parent="Theme.AppCompat.Light.NoActionBar">
+        <item name="android:statusBarColor">@color/playerok_blue</item>
+        <item name="android:navigationBarColor">@color/playerok_blue</item>
+        <item name="android:windowBackground">@color/playerok_blue</item>
+    </style>
+</resources>

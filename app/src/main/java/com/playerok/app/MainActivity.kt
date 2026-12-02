@@ -1,0 +1,264 @@
+package com.playerok.app
+
+import android.annotation.SuppressLint
+import android.content.Intent
+import android.graphics.Bitmap
+import android.net.Uri
+import android.os.Bundle
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.ProgressBar
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
+
+class MainActivity : AppCompatActivity() {
+
+    companion object {
+        // Страница, которая открывается при запуске приложения
+        private const val START_URL = "https://playerok.com/profile/TmSHOP1/products"
+
+        // Этот домен (и его поддомены) открывается внутри приложения.
+        // Все остальные ссылки открываются во внешнем браузере.
+        private const val APP_HOST = "playerok.com"
+    }
+
+    private lateinit var rootLayout: FrameLayout
+    private lateinit var webView: WebView
+    private lateinit var swipeRefresh: SwipeRefreshLayout
+    private lateinit var progressBar: ProgressBar
+    private lateinit var errorView: View
+
+    private var fileCallback: ValueCallback<Array<Uri>>? = null
+    private var pageHasError = false
+
+    // Выбор файла (загрузка фото и документов на сайт)
+    private val fileChooser = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+        fileCallback?.onReceiveValue(uris)
+        fileCallback = null
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_main)
+
+        rootLayout = findViewById(R.id.rootLayout)
+        webView = findViewById(R.id.webView)
+        swipeRefresh = findViewById(R.id.swipeRefresh)
+        progressBar = findViewById(R.id.progressBar)
+        errorView = findViewById(R.id.errorView)
+
+        setupInsets()
+        setupWebView()
+        setupSwipeRefresh()
+        setupBackButton()
+
+        findViewById<Button>(R.id.retryButton).setOnClickListener {
+            setErrorVisible(false)
+            reloadPage()
+        }
+
+        if (savedInstanceState == null || webView.restoreState(savedInstanceState) == null) {
+            webView.loadUrl(START_URL)
+        }
+    }
+
+    // Отступы под статус-бар, вырез камеры, навигацию и клавиатуру
+    private fun setupInsets() {
+        ViewCompat.setOnApplyWindowInsetsListener(rootLayout) { view, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+            view.setPadding(bars.left, bars.top, bars.right, maxOf(bars.bottom, ime.bottom))
+            WindowInsetsCompat.CONSUMED
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun setupWebView() {
+        webView.setBackgroundColor(ContextCompat.getColor(this, R.color.playerok_blue))
+
+        CookieManager.getInstance().apply {
+            setAcceptCookie(true)
+            setAcceptThirdPartyCookies(webView, true)
+        }
+
+        webView.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            useWideViewPort = true
+            loadWithOverviewMode = false
+            setSupportZoom(false)
+            builtInZoomControls = false
+            displayZoomControls = false
+            mediaPlaybackRequiresUserGesture = false
+            javaScriptCanOpenWindowsAutomatically = true
+            allowFileAccess = false
+            allowContentAccess = true
+            cacheMode = WebSettings.LOAD_DEFAULT
+            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            // Убираем пометку "wv", чтобы сайт вёл себя как в обычном Chrome
+            userAgentString = userAgentString.replace("; wv", "")
+        }
+
+        webView.webViewClient = object : WebViewClient() {
+
+            override fun shouldOverrideUrlLoading(
+                view: WebView,
+                request: WebResourceRequest
+            ): Boolean {
+                if (!request.isForMainFrame) return false
+                if (shouldStayInApp(request.url)) return false
+                openExternal(request.url)
+                return true
+            }
+
+            override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                setErrorVisible(false)
+                progressBar.visibility = View.VISIBLE
+            }
+
+            override fun onPageFinished(view: WebView, url: String?) {
+                swipeRefresh.isRefreshing = false
+                if (!pageHasError) progressBar.visibility = View.GONE
+                CookieManager.getInstance().flush()
+            }
+
+            override fun onReceivedError(
+                view: WebView,
+                request: WebResourceRequest,
+                error: WebResourceError
+            ) {
+                if (request.isForMainFrame) {
+                    setErrorVisible(true)
+                }
+            }
+        }
+
+        webView.webChromeClient = object : WebChromeClient() {
+
+            override fun onProgressChanged(view: WebView, newProgress: Int) {
+                progressBar.progress = newProgress
+                progressBar.visibility =
+                    if (newProgress < 100 && !pageHasError) View.VISIBLE else View.GONE
+            }
+
+            override fun onShowFileChooser(
+                view: WebView,
+                callback: ValueCallback<Array<Uri>>,
+                params: FileChooserParams
+            ): Boolean {
+                fileCallback?.onReceiveValue(null)
+                fileCallback = callback
+                return try {
+                    fileChooser.launch(params.createIntent())
+                    true
+                } catch (e: Exception) {
+                    fileCallback = null
+                    false
+                }
+            }
+        }
+
+        // Скачивание файлов — отдаём браузеру/менеджеру загрузок системы
+        webView.setDownloadListener { url, _, _, _, _ ->
+            openExternal(Uri.parse(url))
+        }
+    }
+
+    private fun setupSwipeRefresh() {
+        swipeRefresh.setColorSchemeResources(R.color.playerok_blue)
+        swipeRefresh.setOnRefreshListener { reloadPage() }
+        // Обновление свайпом работает только когда страница прокручена в самый верх
+        swipeRefresh.setOnChildScrollUpCallback { _, _ -> webView.scrollY > 0 }
+    }
+
+    private fun setupBackButton() {
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (webView.canGoBack()) {
+                    webView.goBack()
+                } else {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                }
+            }
+        })
+    }
+
+    private fun reloadPage() {
+        val current = webView.url
+        if (current.isNullOrEmpty() || current == "about:blank") {
+            webView.loadUrl(START_URL)
+        } else {
+            webView.reload()
+        }
+    }
+
+    private fun setErrorVisible(visible: Boolean) {
+        pageHasError = visible
+        errorView.visibility = if (visible) View.VISIBLE else View.GONE
+        if (visible) {
+            progressBar.visibility = View.GONE
+            swipeRefresh.isRefreshing = false
+        }
+    }
+
+    private fun shouldStayInApp(uri: Uri): Boolean {
+        val scheme = uri.scheme?.lowercase() ?: return true
+        if (scheme == "http" || scheme == "https") {
+            val host = uri.host?.lowercase() ?: return true
+            return host == APP_HOST || host.endsWith("." + APP_HOST)
+        }
+        return scheme == "about" || scheme == "blob" || scheme == "data" || scheme == "javascript"
+    }
+
+    private fun openExternal(uri: Uri) {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, uri))
+        } catch (e: Exception) {
+            // Нет приложения, которое может открыть эту ссылку
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        webView.saveState(outState)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        webView.onResume()
+    }
+
+    override fun onPause() {
+        webView.onPause()
+        CookieManager.getInstance().flush()
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        (webView.parent as? ViewGroup)?.removeView(webView)
+        webView.stopLoading()
+        webView.destroy()
+        super.onDestroy()
+    }
+}
