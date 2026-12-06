@@ -2,6 +2,7 @@ name: Build APK
 
 on:
   push:
+    branches: ["**"]
   workflow_dispatch:
 
 permissions:
@@ -24,6 +25,10 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      - name: Accept Android SDK licenses
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -44,5 +49,11 @@ jobs:
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          gh release create "build-${{ github.run_number }}" "Playerok.apk" --title "Playerok build ${{ github.run_number }}" --notes "Debug APK" --latest
+          TAG="build-${{ github.run_number }}"
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" "Playerok.apk" --clobber
+          else
+            gh release create "$TAG" "Playerok.apk" --target "${{ github.sha }}" --title "Playerok build ${{ github.run_number }}" --notes "Debug APK, built automatically by GitHub Actions" --latest
+          fi
