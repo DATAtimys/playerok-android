@@ -2,6 +2,15 @@ package com.playerok.app
 
 import android.annotation.SuppressLint
 import android.content.Intent
+import android.content.pm.ApplicationInfo
+import android.net.http.SslError
+import android.os.Handler
+import android.os.Looper
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.SslErrorHandler
+import android.widget.TextView
+import androidx.webkit.WebSettingsCompat
+import androidx.webkit.WebViewFeature
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
@@ -26,6 +35,9 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 
+// Сколько раз подряд падал встроенный браузер (чтобы не уйти в бесконечный перезапуск)
+private var renderCrashes = 0
+
 class MainActivity : AppCompatActivity() {
 
     companion object {
@@ -44,7 +56,16 @@ class MainActivity : AppCompatActivity() {
     private lateinit var errorView: View
 
     private var fileCallback: ValueCallback<Array<Uri>>? = null
+    private lateinit var errorDetails: TextView
+
     private var pageHasError = false
+    private var softError = false
+
+    // Если страница грузится слишком долго — показываем подсказку с кнопками
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private val loadWatchdog = Runnable {
+        showError(getString(R.string.error_timeout), soft = true)
+    }
 
     // Выбор файла (загрузка фото и документов на сайт)
     private val fileChooser = registerForActivityResult(
@@ -64,6 +85,7 @@ class MainActivity : AppCompatActivity() {
         swipeRefresh = findViewById(R.id.swipeRefresh)
         progressBar = findViewById(R.id.progressBar)
         errorView = findViewById(R.id.errorView)
+        errorDetails = findViewById(R.id.errorDetails)
 
         setupInsets()
         setupWebView()
@@ -73,6 +95,14 @@ class MainActivity : AppCompatActivity() {
         findViewById<Button>(R.id.retryButton).setOnClickListener {
             setErrorVisible(false)
             reloadPage()
+        }
+
+        // Запасной вариант: открыть эту же страницу в обычном браузере телефона
+        findViewById<Button>(R.id.browserButton).setOnClickListener {
+            val current = webView.url
+            openExternal(
+                Uri.parse(if (current != null && current.startsWith("http")) current else START_URL)
+            )
         }
 
         if (savedInstanceState == null || webView.restoreState(savedInstanceState) == null) {
@@ -101,6 +131,16 @@ class MainActivity : AppCompatActivity() {
             setAcceptThirdPartyCookies(webView, true)
         }
 
+        // Отладка через chrome://inspect (только в debug-сборке)
+        if ((applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            WebView.setWebContentsDebuggingEnabled(true)
+        }
+
+        // Не отправляем заголовок X-Requested-With: по нему сайты распознают WebView
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
+            WebSettingsCompat.setRequestedWithHeaderOriginAllowList(webView.settings, emptySet())
+        }
+
         webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
@@ -116,7 +156,8 @@ class MainActivity : AppCompatActivity() {
             cacheMode = WebSettings.LOAD_DEFAULT
             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             // Убираем пометку "wv", чтобы сайт вёл себя как в обычном Chrome
-            userAgentString = userAgentString.replace("; wv", "")
+            // User-Agent как у обычного мобильного Chrome: без "wv" и без "Version/4.0"
+            userAgentString = userAgentString.replace("; wv", "").replace(" Version/4.0", "")
         }
 
         webView.webViewClient = object : WebViewClient() {
@@ -134,10 +175,15 @@ class MainActivity : AppCompatActivity() {
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                 setErrorVisible(false)
                 progressBar.visibility = View.VISIBLE
+                uiHandler.removeCallbacks(loadWatchdog)
+                uiHandler.postDelayed(loadWatchdog, 40000L)
             }
 
             override fun onPageFinished(view: WebView, url: String?) {
+                uiHandler.removeCallbacks(loadWatchdog)
                 swipeRefresh.isRefreshing = false
+                // Страница всё-таки загрузилась — прячем подсказку про долгую загрузку
+                if (softError) setErrorVisible(false)
                 if (!pageHasError) progressBar.visibility = View.GONE
                 CookieManager.getInstance().flush()
             }
@@ -147,9 +193,36 @@ class MainActivity : AppCompatActivity() {
                 request: WebResourceRequest,
                 error: WebResourceError
             ) {
-                if (request.isForMainFrame) {
-                    setErrorVisible(true)
+                if (!request.isForMainFrame) return
+                val description = error.description?.toString().orEmpty()
+                // ERR_ABORTED — обычная отмена перехода (например, при редиректе), это не ошибка
+                if (description.contains("ERR_ABORTED")) return
+                uiHandler.removeCallbacks(loadWatchdog)
+                showError(getString(R.string.error_details, description, error.errorCode))
+            }
+
+            override fun onReceivedSslError(
+                view: WebView,
+                handler: SslErrorHandler,
+                error: SslError
+            ) {
+                // Небезопасное соединение не пропускаем, но объясняем причину
+                handler.cancel()
+                uiHandler.removeCallbacks(loadWatchdog)
+                showError(getString(R.string.error_ssl))
+            }
+
+            override fun onRenderProcessGone(
+                view: WebView,
+                detail: RenderProcessGoneDetail
+            ): Boolean {
+                // Встроенный браузер аварийно завершился — пересоздаём экран
+                if (renderCrashes++ < 2) {
+                    recreate()
+                } else {
+                    showError(getString(R.string.error_crash))
                 }
+                return true
             }
         }
 
@@ -215,11 +288,20 @@ class MainActivity : AppCompatActivity() {
 
     private fun setErrorVisible(visible: Boolean) {
         pageHasError = visible
+        softError = false
         errorView.visibility = if (visible) View.VISIBLE else View.GONE
         if (visible) {
             progressBar.visibility = View.GONE
             swipeRefresh.isRefreshing = false
         }
+    }
+
+    // Показывает экран ошибки с причиной. soft = true для "долго грузится":
+    // такая подсказка сама скроется, если страница всё же загрузится.
+    private fun showError(message: String, soft: Boolean = false) {
+        errorDetails.text = message
+        setErrorVisible(true)
+        softError = soft
     }
 
     private fun shouldStayInApp(uri: Uri): Boolean {

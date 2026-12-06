@@ -3,4 +3,9 @@
     <string name="error_title">Нет соединения</string>
     <string name="error_message">Не удалось загрузить страницу.\nПроверьте интернет и попробуйте снова.</string>
     <string name="retry">Повторить</string>
+    <string name="open_browser">Открыть в браузере</string>
+    <string name="error_details">Причина: %1$s (код %2$d)</string>
+    <string name="error_timeout">Сайт слишком долго отвечает. Проверьте интернет (при необходимости включите VPN) или откройте сайт в браузере.</string>
+    <string name="error_ssl">Ошибка защищённого соединения. Проверьте, что на телефоне верно выставлены дата и время.</string>
+    <string name="error_crash">Встроенный браузер (Android System WebView) аварийно завершился. Обновите его в Google Play.</string>
 </resources>
