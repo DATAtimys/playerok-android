@@ -11,6 +11,10 @@ import android.webkit.SslErrorHandler
 import android.widget.TextView
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewFeature
+import androidx.webkit.WebViewCompat
+import androidx.browser.customtabs.CustomTabColorSchemeParams
+import androidx.browser.customtabs.CustomTabsIntent
+import org.json.JSONTokener
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
@@ -57,6 +61,9 @@ class MainActivity : AppCompatActivity() {
 
     private var fileCallback: ValueCallback<Array<Uri>>? = null
     private lateinit var errorDetails: TextView
+    private lateinit var hintBar: View
+    private lateinit var hintText: TextView
+    private var blankChecks = 0
 
     private var pageHasError = false
     private var softError = false
@@ -64,8 +71,11 @@ class MainActivity : AppCompatActivity() {
     // Если страница грузится слишком долго — показываем подсказку с кнопками
     private val uiHandler = Handler(Looper.getMainLooper())
     private val loadWatchdog = Runnable {
-        showError(getString(R.string.error_timeout), soft = true)
+        showHint(getString(R.string.error_timeout))
     }
+
+    // Через несколько секунд после загрузки проверяем, что страница не пустая
+    private val blankCheck = Runnable { inspectPage() }
 
     // Выбор файла (загрузка фото и документов на сайт)
     private val fileChooser = registerForActivityResult(
@@ -86,6 +96,10 @@ class MainActivity : AppCompatActivity() {
         progressBar = findViewById(R.id.progressBar)
         errorView = findViewById(R.id.errorView)
         errorDetails = findViewById(R.id.errorDetails)
+        hintBar = findViewById(R.id.hintBar)
+        hintText = findViewById(R.id.hintText)
+        findViewById<Button>(R.id.hintOpen).setOnClickListener { openInChrome(currentUrlOrStart()) }
+        findViewById<Button>(R.id.hintClose).setOnClickListener { hideHint() }
 
         setupInsets()
         setupWebView()
@@ -99,10 +113,7 @@ class MainActivity : AppCompatActivity() {
 
         // Запасной вариант: открыть эту же страницу в обычном браузере телефона
         findViewById<Button>(R.id.browserButton).setOnClickListener {
-            val current = webView.url
-            openExternal(
-                Uri.parse(if (current != null && current.startsWith("http")) current else START_URL)
-            )
+            openInChrome(currentUrlOrStart())
         }
 
         if (savedInstanceState == null || webView.restoreState(savedInstanceState) == null) {
@@ -177,6 +188,8 @@ class MainActivity : AppCompatActivity() {
                 progressBar.visibility = View.VISIBLE
                 uiHandler.removeCallbacks(loadWatchdog)
                 uiHandler.postDelayed(loadWatchdog, 40000L)
+                uiHandler.removeCallbacks(blankCheck)
+                hideHint()
             }
 
             override fun onPageFinished(view: WebView, url: String?) {
@@ -186,6 +199,7 @@ class MainActivity : AppCompatActivity() {
                 if (softError) setErrorVisible(false)
                 if (!pageHasError) progressBar.visibility = View.GONE
                 CookieManager.getInstance().flush()
+                scheduleInspection()
             }
 
             override fun onReceivedError(
@@ -304,6 +318,82 @@ class MainActivity : AppCompatActivity() {
         softError = soft
     }
 
+    private fun currentUrlOrStart(): String {
+        val current = webView.url
+        return if (current != null && current.startsWith("http")) current else START_URL
+    }
+
+    private fun webViewVersion(): String {
+        return try {
+            WebViewCompat.getCurrentWebViewPackage(this)?.versionName ?: "?"
+        } catch (e: Exception) {
+            "?"
+        }
+    }
+
+    // Открыть страницу в настоящем Chrome (Custom Tab) — работает, даже если сайт не любит WebView
+    private fun openInChrome(url: String) {
+        try {
+            val colors = CustomTabColorSchemeParams.Builder()
+                .setToolbarColor(ContextCompat.getColor(this, R.color.playerok_blue))
+                .build()
+            CustomTabsIntent.Builder()
+                .setDefaultColorSchemeParams(colors)
+                .setShowTitle(true)
+                .build()
+                .launchUrl(this, Uri.parse(url))
+        } catch (e: Exception) {
+            openExternal(Uri.parse(url))
+        }
+    }
+
+    private fun showHint(message: String) {
+        hintText.text = message
+        hintBar.visibility = View.VISIBLE
+    }
+
+    private fun hideHint() {
+        hintBar.visibility = View.GONE
+    }
+
+    private fun scheduleInspection() {
+        blankChecks = 0
+        uiHandler.removeCallbacks(blankCheck)
+        uiHandler.postDelayed(blankCheck, 5000L)
+    }
+
+    // Проверяем, что на странице есть содержимое, а не пустой экран или проверка браузера
+    private fun inspectPage() {
+        if (isFinishing || isDestroyed || pageHasError) return
+        val script = "(function(){var b=document.body;var n=b?b.innerText.trim().length:-1;return document.title+'|'+n;})()"
+        webView.evaluateJavascript(script) { raw ->
+            val value = try {
+                JSONTokener(raw ?: "null").nextValue() as? String
+            } catch (e: Exception) {
+                null
+            }
+            if (value != null) {
+                val parts = value.split("|")
+                val length = parts.last().toIntOrNull()
+                val title = parts.dropLast(1).joinToString("|")
+                val challenge = Regex(
+                    "just a moment|attention required|checking your browser|verify you are human|один момент",
+                    RegexOption.IGNORE_CASE
+                ).containsMatchIn(title)
+                val blank = length != null && length <= 30
+                when {
+                    challenge -> showHint(getString(R.string.hint_challenge))
+                    blank -> showHint(getString(R.string.hint_blank, webViewVersion()))
+                    else -> hideHint()
+                }
+                if ((challenge || blank) && blankChecks < 4) {
+                    blankChecks++
+                    uiHandler.postDelayed(blankCheck, 5000L)
+                }
+            }
+        }
+    }
+
     private fun shouldStayInApp(uri: Uri): Boolean {
         val scheme = uri.scheme?.lowercase() ?: return true
         if (scheme == "http" || scheme == "https") {
@@ -338,6 +428,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        uiHandler.removeCallbacksAndMessages(null)
         (webView.parent as? ViewGroup)?.removeView(webView)
         webView.stopLoading()
         webView.destroy()
